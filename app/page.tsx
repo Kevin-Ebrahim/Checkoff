@@ -1,46 +1,5 @@
 import { getAppDatabase } from '@/lib/db/db';
-import { listTasks } from '@/lib/db/tasks';
-import { createTaskAction } from './actions';
-
-export const dynamic = 'force-dynamic';
-
-export default function Home() {
-  const tasks = listTasks(getAppDatabase());
-
-  return (
-    <main>
-      <h1>Task App</h1>
-
-      <form action={createTaskAction}>
-        <div>
-          <label htmlFor="title">Title</label>
-          <input id="title" name="title" type="text" required />
-        </div>
-        <div>
-          <label htmlFor="description">Description</label>
-          <textarea id="description" name="description" />
-        </div>
-        <div>
-          <label htmlFor="dueDate">Due Date</label>
-          <input id="dueDate" name="dueDate" type="date" required />
-        </div>
-        <div>
-          <label htmlFor="topic">Topic</label>
-          <input id="topic" name="topic" type="text" />
-        </div>
-        <button type="submit">Add Task</button>
-      </form>
-
-      <h2>Active Tasks</h2>
-      <ul>
-        {tasks.map((task) => (
-          <li key={task.id}>
-            <strong>{task.title}</strong> — {task.description} — Due{' '}
-            {new Date(task.dueDate).toLocaleDateString()} — {task.topic} —{' '}
-            {task.status}
-          </li>
-        ))}
-      </ul>
-    </main>
-  );
-}
+import { getActivity, getSetting, listProjects, listTags, listTasks, listViews } from '@/lib/db/tasks';
+import Workspace from './workspace';
+export const dynamic='force-dynamic';
+export default function Home(){const db=getAppDatabase();return <Workspace tasks={listTasks(db)} archived={listTasks(db,{archived:true})} tags={listTags(db)} projects={listProjects(db)} views={listViews(db)} activity={getActivity(db)} settings={{theme:getSetting(db,'theme')??'system',density:getSetting(db,'density')??'comfortable'}}/>}

@@ -30,6 +30,19 @@ export function initializeDatabase(db: DatabaseSync): void {
   }
 
   db.exec(schema);
+  const migrationRows = [
+    [1, 'initial task schema'],
+    [2, 'tags projects activity and FTS'],
+    [3, 'subtasks dependencies recurrence and undo'],
+  ] as const;
+  const recordMigration = db.prepare(`
+    INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)
+  `);
+  for (const [version, name] of migrationRows) recordMigration.run(version, name, Date.now());
+  db.exec(`
+    INSERT OR IGNORE INTO undo_state(activity_id, undone, generated)
+    SELECT id, 0, 0 FROM activity;
+  `);
   db.exec(`
     INSERT INTO tasks_fts(rowid, title, description) SELECT id, title, description FROM tasks
     WHERE id NOT IN (SELECT rowid FROM tasks_fts);

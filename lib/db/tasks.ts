@@ -1,9 +1,11 @@
 import { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { dateKey, snoozedDate } from '../dates';
 
 export type Status = 'Todo' | 'In-Progress' | 'Complete';
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3';
 export type SortKey = 'topic' | 'status' | 'dueDate' | 'priority' | 'effort';
+export type RecurrenceRule = 'daily' | 'weekly' | 'monthly' | 'custom';
 
 export interface Tag { id: number; name: string; color: string }
 export interface Project { id: number; name: string; description: string; completion: number }
@@ -18,6 +20,14 @@ export interface Task {
   priority: Priority;
   effort: number;
   projectId: number | null;
+  parentId: number | null;
+  recurrenceRule: RecurrenceRule | null;
+  recurrenceInterval: number;
+  recurrenceActive: boolean;
+  seriesId: string | null;
+  blockedBy: number[];
+  blocks: number[];
+  childProgress: number | null;
   archived: boolean;
   createdAt: number;
   updatedAt: number;
@@ -33,6 +43,12 @@ export interface CreateTaskInput {
   priority?: Priority;
   effort?: number;
   projectId?: number | null;
+  parentId?: number | null;
+  recurrenceRule?: RecurrenceRule | null;
+  recurrenceInterval?: number;
+  recurrenceActive?: boolean;
+  seriesId?: string | null;
+  blockerIds?: number[];
   tagIds?: number[];
 }
 export type UpdateTaskInput = Partial<Omit<CreateTaskInput, 'tagIds'>> & { tagIds?: number[] };
@@ -67,6 +83,14 @@ function mapTask(row: Record<string, unknown>, tags: Tag[] = []): Task {
     priority: row.priority as Priority,
     effort: row.effort as number,
     projectId: (row.project_id as number | null) ?? null,
+    parentId: (row.parent_id as number | null) ?? null,
+    recurrenceRule: (row.recurrence_rule as RecurrenceRule | null) ?? null,
+    recurrenceInterval: (row.recurrence_interval as number) ?? 1,
+    recurrenceActive: Boolean(row.recurrence_active),
+    seriesId: (row.series_id as string | null) ?? null,
+    blockedBy: [],
+    blocks: [],
+    childProgress: null,
     archived: Boolean(row.archived),
     createdAt: row.created_at as number,
     updatedAt: row.updated_at as number,
@@ -81,7 +105,7 @@ function validate(input: CreateTaskInput | UpdateTaskInput): void {
   }
 }
 
-function snapshot(task: Task): Record<string, unknown> {
+export function snapshot(task: Task): Record<string, unknown> {
   return {
     title: task.title,
     description: task.description,
@@ -92,22 +116,34 @@ function snapshot(task: Task): Record<string, unknown> {
     priority: task.priority,
     effort: task.effort,
     projectId: task.projectId,
+    parentId: task.parentId,
+    recurrenceRule: task.recurrenceRule,
+    recurrenceInterval: task.recurrenceInterval,
+    recurrenceActive: task.recurrenceActive,
+    seriesId: task.seriesId,
+    blockerIds: task.blockedBy,
     tagIds: task.tags.map((tag) => tag.id),
     archived: task.archived,
   };
 }
 
-function recordActivity(
+export function recordActivity(
   db: DatabaseSync,
   taskId: number,
   kind: ActivityEvent['kind'],
   previousValues: Record<string, unknown>,
   newValues: Record<string, unknown>,
-): void {
-  db.prepare(`
+  generated = false,
+): number {
+  const result = db.prepare(`
     INSERT INTO activity(task_id, kind, previous_values, new_values, created_at)
     VALUES (?, ?, ?, ?, ?)
   `).run(taskId, kind, JSON.stringify(previousValues), JSON.stringify(newValues), Date.now());
+  const activityId = Number(result.lastInsertRowid);
+  if (!generated) db.prepare('DELETE FROM undo_state WHERE undone = 1').run();
+  db.prepare('INSERT OR REPLACE INTO undo_state(activity_id, undone, generated) VALUES (?, 0, ?)')
+    .run(activityId, Number(generated));
+  return activityId;
 }
 
 function taskTags(db: DatabaseSync, taskId: number): Tag[] {
@@ -119,6 +155,77 @@ function taskTags(db: DatabaseSync, taskId: number): Tag[] {
   return rows.map((row) => ({ id: row.id, name: row.name, color: row.color }));
 }
 
+function enrichTask(db: DatabaseSync, task: Task): Task {
+  task.blockedBy = (db.prepare('SELECT blocker_id id FROM task_dependencies WHERE blocked_id = ?')
+    .all(task.id) as unknown as { id: number }[]).map((row) => row.id);
+  task.blocks = (db.prepare('SELECT blocked_id id FROM task_dependencies WHERE blocker_id = ?')
+    .all(task.id) as unknown as { id: number }[]).map((row) => row.id);
+  const progress = db.prepare(`
+    WITH RECURSIVE descendants(id, status) AS (
+      SELECT id, status FROM tasks WHERE parent_id = ? AND archived = 0
+      UNION ALL SELECT tasks.id, tasks.status FROM tasks
+      JOIN descendants ON tasks.parent_id = descendants.id WHERE tasks.archived = 0
+    ) SELECT COUNT(*) total, SUM(CASE WHEN status = 'Complete' THEN 1 ELSE 0 END) complete
+    FROM descendants
+  `).get(task.id) as { total: number; complete: number | null };
+  task.childProgress = progress.total ? Math.round(100 * Number(progress.complete ?? 0) / progress.total) : null;
+  return task;
+}
+
+function nextRecurrenceDate(epoch: number, rule: RecurrenceRule, interval: number): number {
+  const date = new Date(epoch);
+  if (rule === 'monthly') {
+    const originalDay = date.getUTCDate();
+    const targetMonth = date.getUTCMonth() + interval;
+    const targetYear = date.getUTCFullYear() + Math.floor(targetMonth / 12);
+    const month = ((targetMonth % 12) + 12) % 12;
+    const lastDay = new Date(Date.UTC(targetYear, month + 1, 0, 12)).getUTCDate();
+    return Date.UTC(targetYear, month, Math.min(originalDay, lastDay), date.getUTCHours(), date.getUTCMinutes());
+  }
+  const days = rule === 'daily' ? interval : rule === 'weekly' ? 7 * interval : interval;
+  return epoch + days * 86_400_000;
+}
+
+export function setTaskDependencies(db: DatabaseSync, taskId: number, blockerIds: number[]): void {
+  const unique = [...new Set(blockerIds)];
+  const edges = db.prepare('SELECT blocker_id, blocked_id FROM task_dependencies').all() as unknown as
+    { blocker_id: number; blocked_id: number }[];
+  const names = new Map((db.prepare('SELECT id, title FROM tasks').all() as unknown as
+    { id: number; title: string }[]).map((row) => [row.id, row.title]));
+  const adjacency = new Map<number, number[]>();
+  for (const edge of edges.filter((edge) => edge.blocked_id !== taskId)) {
+    adjacency.set(edge.blocker_id, [...(adjacency.get(edge.blocker_id) ?? []), edge.blocked_id]);
+  }
+  const findPath = (from: number, target: number, visited = new Set<number>()): number[] | null => {
+    if (from === target) return [from];
+    if (visited.has(from)) return null;
+    visited.add(from);
+    for (const next of adjacency.get(from) ?? []) {
+      const path = findPath(next, target, visited);
+      if (path) return [from, ...path];
+    }
+    return null;
+  };
+  for (const blockerId of unique) {
+    const path = findPath(taskId, blockerId);
+    if (blockerId === taskId || path) {
+      const cycle = [...(path ?? [taskId]), taskId].map((id) => names.get(id) ?? `#${id}`).join(' → ');
+      throw new Error(`Dependency cycle refused: ${cycle}`);
+    }
+  }
+  db.prepare('DELETE FROM task_dependencies WHERE blocked_id = ?').run(taskId);
+  const insert = db.prepare('INSERT INTO task_dependencies(blocker_id, blocked_id) VALUES (?, ?)');
+  for (const blockerId of unique) insert.run(blockerId, taskId);
+}
+
+export function getIncompleteBlockers(db: DatabaseSync, taskId: number): Task[] {
+  const rows = db.prepare(`
+    SELECT tasks.* FROM tasks JOIN task_dependencies ON task_dependencies.blocker_id = tasks.id
+    WHERE task_dependencies.blocked_id = ? AND tasks.status <> 'Complete'
+  `).all(taskId) as unknown as Record<string, unknown>[];
+  return rows.map((row) => mapTask(row, taskTags(db, row.id as number)));
+}
+
 export function createTask(db: DatabaseSync, input: CreateTaskInput): Task {
   validate(input);
   const now = Date.now();
@@ -128,18 +235,22 @@ export function createTask(db: DatabaseSync, input: CreateTaskInput): Task {
     const row = db.prepare(`
       INSERT INTO tasks(
         title, description, due_date, start_date, topic, status, priority,
-        effort, project_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+        effort, project_id, parent_id, recurrence_rule, recurrence_interval,
+        recurrence_active, series_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
     `).get(
       input.title.trim(), input.description ?? '', input.dueDate, input.startDate ?? null,
       input.topic ?? '', input.status ?? 'Todo', input.priority ?? 'P2', input.effort ?? 1,
-      input.projectId ?? null, now, now,
+      input.projectId ?? null, input.parentId ?? null, input.recurrenceRule ?? null,
+      input.recurrenceInterval ?? 1, Number(input.recurrenceActive ?? Boolean(input.recurrenceRule)),
+      input.seriesId ?? (input.recurrenceRule ? randomUUID() : null), now, now,
     ) as unknown as Record<string, unknown>;
     const id = row.id as number;
     db.prepare('INSERT INTO tasks_fts(rowid, title, description) VALUES (?, ?, ?)')
       .run(id, row.title as string, row.description as string);
     setTaskTags(db, id, input.tagIds ?? []);
-    const task = mapTask(row, taskTags(db, id));
+    setTaskDependencies(db, id, input.blockerIds ?? []);
+    const task = enrichTask(db, mapTask(row, taskTags(db, id)));
     recordActivity(db, id, 'create', {}, snapshot(task));
     if (ownsTransaction) db.exec('COMMIT');
     return task;
@@ -153,7 +264,7 @@ export function getTaskById(db: DatabaseSync, id: number): Task | undefined {
   const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
     | Record<string, unknown>
     | undefined;
-  return row ? mapTask(row, taskTags(db, id)) : undefined;
+  return row ? enrichTask(db, mapTask(row, taskTags(db, id))) : undefined;
 }
 
 export function listTasks(
@@ -213,24 +324,57 @@ export function listTasks(
     tags.push({ id: relation.id, name: relation.name, color: relation.color });
     tagsByTask.set(relation.task_id, tags);
   }
-  return rows.map((row) => mapTask(row, tagsByTask.get(row.id as number) ?? []));
+  const tasks = rows.map((row) => mapTask(row, tagsByTask.get(row.id as number) ?? []));
+  if (!ids.length) return tasks;
+  const dependencies = db.prepare(`
+    SELECT blocker_id, blocked_id FROM task_dependencies
+    WHERE blocker_id IN (${ids.map(() => '?').join(',')})
+       OR blocked_id IN (${ids.map(() => '?').join(',')})
+  `).all(...ids, ...ids) as unknown as { blocker_id: number; blocked_id: number }[];
+  const progressRows = db.prepare(`
+    WITH RECURSIVE tree(root_id, id, status) AS (
+      SELECT parent_id, id, status FROM tasks
+      WHERE parent_id IN (${ids.map(() => '?').join(',')}) AND archived = 0
+      UNION ALL SELECT tree.root_id, tasks.id, tasks.status FROM tasks
+      JOIN tree ON tasks.parent_id = tree.id WHERE tasks.archived = 0
+    ) SELECT root_id parent_id, COUNT(*) total,
+      SUM(CASE WHEN status = 'Complete' THEN 1 ELSE 0 END) complete
+    FROM tree GROUP BY root_id
+  `).all(...ids) as unknown as { parent_id: number; total: number; complete: number }[];
+  for (const task of tasks) {
+    task.blockedBy = dependencies.filter((row) => row.blocked_id === task.id).map((row) => row.blocker_id);
+    task.blocks = dependencies.filter((row) => row.blocker_id === task.id).map((row) => row.blocked_id);
+    const progress = progressRows.find((row) => row.parent_id === task.id);
+    task.childProgress = progress ? Math.round(100 * progress.complete / progress.total) : null;
+  }
+  return tasks;
 }
 
 export function updateTask(db: DatabaseSync, id: number, input: UpdateTaskInput): Task | undefined {
   validate(input);
   const previous = getTaskById(db, id);
   if (!previous) return undefined;
+  if (input.status === 'In-Progress') {
+    const blockers = getIncompleteBlockers(db, id);
+    if (blockers.length) throw new Error(`Task is blocked by: ${blockers.map((task) => task.title).join(', ')}`);
+  }
   const sets: string[] = [];
   const values: SQLInputValue[] = [];
   const fields = [
     ['title', 'title'], ['description', 'description'], ['dueDate', 'due_date'],
     ['startDate', 'start_date'], ['topic', 'topic'], ['status', 'status'],
     ['priority', 'priority'], ['effort', 'effort'], ['projectId', 'project_id'],
+    ['parentId', 'parent_id'], ['recurrenceRule', 'recurrence_rule'],
+    ['recurrenceInterval', 'recurrence_interval'], ['recurrenceActive', 'recurrence_active'],
+    ['seriesId', 'series_id'],
   ] as const;
   for (const [key, column] of fields) {
-    if (input[key] !== undefined) { sets.push(`${column} = ?`); values.push(input[key] as SQLInputValue); }
+    if (input[key] !== undefined) {
+      sets.push(`${column} = ?`);
+      values.push((key === 'recurrenceActive' ? Number(input[key]) : input[key]) as SQLInputValue);
+    }
   }
-  if (!sets.length && input.tagIds === undefined) return previous;
+  if (!sets.length && input.tagIds === undefined && input.blockerIds === undefined) return previous;
 
   db.exec('BEGIN');
   try {
@@ -249,6 +393,7 @@ export function updateTask(db: DatabaseSync, id: number, input: UpdateTaskInput)
       }
     }
     if (input.tagIds !== undefined) setTaskTags(db, id, input.tagIds);
+    if (input.blockerIds !== undefined) setTaskDependencies(db, id, input.blockerIds);
     const current = getTaskById(db, id)!;
     const before = snapshot(previous);
     const after = snapshot(current);
@@ -264,6 +409,17 @@ export function updateTask(db: DatabaseSync, id: number, input: UpdateTaskInput)
       const kind = Object.keys(newValues).length === 1 && 'status' in newValues ? 'status' : 'edit';
       recordActivity(db, id, kind, oldValues, newValues);
     }
+    if (previous.status !== 'Complete' && current.status === 'Complete' && current.recurrenceActive && current.recurrenceRule) {
+      createTask(db, {
+        title: current.title, description: current.description,
+        dueDate: nextRecurrenceDate(current.dueDate, current.recurrenceRule, current.recurrenceInterval),
+        startDate: current.startDate === null ? null : nextRecurrenceDate(current.startDate, current.recurrenceRule, current.recurrenceInterval),
+        topic: current.topic, status: 'Todo', priority: current.priority, effort: current.effort,
+        projectId: current.projectId, parentId: current.parentId, tagIds: current.tags.map((tag) => tag.id),
+        blockerIds: current.blockedBy, recurrenceRule: current.recurrenceRule,
+        recurrenceInterval: current.recurrenceInterval, recurrenceActive: true, seriesId: current.seriesId,
+      });
+    }
     db.exec('COMMIT');
     return current;
   } catch (error) {
@@ -278,7 +434,11 @@ export function archiveTask(db: DatabaseSync, id: number): Task | undefined {
   if (previous.archived) return previous;
   db.exec('BEGIN');
   try {
-    db.prepare('UPDATE tasks SET archived = 1, updated_at = ? WHERE id = ?').run(Date.now(), id);
+    db.prepare(`WITH RECURSIVE descendants(id) AS (
+      SELECT id FROM tasks WHERE id = ?
+      UNION ALL SELECT tasks.id FROM tasks JOIN descendants ON tasks.parent_id = descendants.id
+    ) UPDATE tasks SET archived = 1, updated_at = ? WHERE id IN (SELECT id FROM descendants)`)
+      .run(id, Date.now());
     recordActivity(db, id, 'archive', { archived: false }, { archived: true });
     db.exec('COMMIT');
     return getTaskById(db, id);
@@ -363,11 +523,11 @@ export function searchTasks(db: DatabaseSync, query: string): SearchHit[] {
   `).all(expression) as unknown as SearchHit[];
 }
 
-export function getActivity(db: DatabaseSync, taskId?: number): ActivityEvent[] {
+export function getActivity(db: DatabaseSync, taskId?: number, limit = 500): ActivityEvent[] {
   const rows = db.prepare(`
     SELECT * FROM activity ${taskId === undefined ? '' : 'WHERE task_id = ?'}
-    ORDER BY created_at DESC, id DESC
-  `).all(...(taskId === undefined ? [] : [taskId])) as unknown as Record<string, unknown>[];
+    ORDER BY created_at DESC, id DESC LIMIT ?
+  `).all(...(taskId === undefined ? [] : [taskId]), limit) as unknown as Record<string, unknown>[];
   return rows.map((row) => ({
     id: row.id as number,
     taskId: row.task_id as number,
@@ -423,4 +583,14 @@ export function snoozeTask(
   if (!task) return undefined;
   const safeToday = /^\d{4}-\d{2}-\d{2}$/.test(today) ? today : dateKey(Date.now());
   return updateTask(db, id, { startDate: snoozedDate(task.startDate, safeToday, days) });
+}
+
+export function endRecurrenceSeries(db: DatabaseSync, seriesId: string): void {
+  db.prepare('UPDATE tasks SET recurrence_active = 0, updated_at = ? WHERE series_id = ? AND status <> ?')
+    .run(Date.now(), seriesId, 'Complete');
+}
+
+export function countTasks(db: DatabaseSync, archived = false): number {
+  return Number((db.prepare('SELECT COUNT(*) count FROM tasks WHERE archived = ?')
+    .get(Number(archived)) as { count: number }).count);
 }

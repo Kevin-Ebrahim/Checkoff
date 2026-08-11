@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cd /home/keve/dev/Uni/SDP/Lab-2 && git status --short && git branch --show-current && git log --oneline -5)",
+      "Bash(git -C /home/keve/dev/Uni/SDP/Lab-2 status --short && git -C /home/keve/dev/Uni/SDP/Lab-2 log --oneline -10)",
+      "Bash(node --version && npm --version && npx --version)",
+      "Bash(node:*)",
+      "Bash(mkdir -p /tmp/nodets/lib && echo \"import { test } from 'node:test'; test\\('x', \\(\\) => {}\\);\" > /tmp/nodets/lib/a.test.ts && echo '{\"type\":\"module\"}' > /tmp/nodets/package.json && node --experimental-strip-types --test '/tmp/nodets/lib/**/*.test.ts')",
+      "Bash(npx:*)",
+      "Bash(mkdir -p /tmp/nodets2/lib && echo \"import { test } from 'node:test'; test\\('x', \\(\\) => {}\\);\" > /tmp/nodets2/lib/a.test.ts && node --experimental-strip-types --test '/tmp/nodets2/lib/**/*.test.ts')",
+      "Bash(mkdir -p /tmp/nodets3/lib && cat > /tmp/nodets3/lib/db.ts <<'EOF'\nexport function foo\\(\\) { return 1; }\nEOF\ncat > /tmp/nodets3/lib/a.test.ts <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { foo } from './db';\ntest\\('x', \\(\\) => { assert.equal\\(foo\\(\\), 1\\); }\\);\nEOF\nnode --experimental-strip-types --test '/tmp/nodets3/lib/**/*.test.ts')",
+      "Bash(cat > /tmp/nodets3/lib/a.test.ts <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { foo } from './db.ts';\ntest\\('x', \\(\\) => { assert.equal\\(foo\\(\\), 1\\); }\\);\nEOF\nnode --experimental-strip-types --test '/tmp/nodets3/lib/**/*.test.ts')",
+      "Bash(mkdir -p /tmp/tstest && cat > /tmp/tstest/db.ts <<'EOF'\nexport function foo\\(\\) { return 1; }\nEOF\ncat > /tmp/tstest/main.ts <<'EOF'\nimport { foo } from './db.ts';\nconsole.log\\(foo\\(\\)\\);\nEOF\ncat > /tmp/tstest/tsconfig.json <<'EOF'\n{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"esnext\",\n    \"moduleResolution\": \"bundler\",\n    \"strict\": true,\n    \"noEmit\": true,\n    \"skipLibCheck\": true\n  }\n}\nEOF\nnpx tsc --noEmit -p /tmp/tstest/tsconfig.json 2>&1 | head -20)",
+      "Bash(mkdir -p /tmp/tsxtest && cd /tmp/tsxtest && npm init -y && npm install --save-dev tsx)",
+      "Bash(mkdir -p /tmp/tsxtest/lib && cat > /tmp/tsxtest/lib/db.ts <<'EOF'\nimport { DatabaseSync } from 'node:sqlite';\nexport function createDatabase\\(path: string\\) {\n  const db = new DatabaseSync\\(path\\);\n  db.exec\\('CREATE TABLE IF NOT EXISTS t \\(id INTEGER PRIMARY KEY\\)'\\);\n  return db;\n}\nEOF\ncat > /tmp/tsxtest/lib/a.test.ts <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { createDatabase } from './db';\ntest\\('sqlite', \\(\\) => {\n  const db = createDatabase\\(':memory:'\\);\n  const stmt = db.prepare\\('INSERT INTO t DEFAULT VALUES RETURNING id'\\);\n  const row = stmt.get\\(\\) as any;\n  assert.equal\\(row.id, 1\\);\n}\\);\nEOF\nnode --import=tsx --test '/tmp/tsxtest/lib/**/*.test.ts')",
+      "Bash(cd /tmp/tsxtest && node --import=tsx --test 'lib/**/*.test.ts')"
+    ]
+  }
+}
